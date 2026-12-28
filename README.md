@@ -150,9 +150,9 @@ The decoder validates reserved flag bits, reserved header bytes, exact input con
 
 ## Usage
 
-### Add as a `paw` path dependency
+### Add as a `paw` dependency
 
-Clone this repository next to your project and declare it in `Package.toml`:
+Declare `mwlz` in `Package.toml` (resolved through `meow-land/paw-index`):
 
 ```toml
 [package]
@@ -165,10 +165,17 @@ entry = "src/main.mwl"
 root = "src"
 
 [dependencies]
-mwlz = { path = "../mwlz" }
+mwlz = "0.2.0"
 ```
 
-> Note: a central `paw` package registry is planned, so later you will be able to install `mwlz` with a plain version entry (`mwlz = "0.2.0"`). For now, use a local `path` dependency (or `git`).
+You can also pin it directly by local path or git repository:
+
+```toml
+[dependencies]
+mwlz = { path = "../mwlz" }
+# or:
+# mwlz = { git = "https://github.com/meow-land/mwlz", branch = "meowl" }
+```
 
 ### Basic roundtrip
 
@@ -181,8 +188,8 @@ from mwlz.decompress import decompress
 func main() {
     const msg: str = "hello from mwLZ! hello from mwLZ! hello from mwLZ! hello from mwLZ!"
     const input = msg.as_bytes()
-    const comp: [512]u8 = [0...]
-    const decomp: [256]u8 = [0...]
+    var comp: [512]u8 = [0...]
+    var decomp: [256]u8 = [0...]
 
     const c_len = compress(input, comp, DictMode.Freeze) catch {
         return
@@ -198,6 +205,8 @@ func main() {
 ### Reusing state across chunks
 
 Allocate `CompressorState` and `DecompressorState` once and reuse them across calls to keep the tables warm in L1. Both implement `Resettable`.
+
+> Stack note: the convenience wrappers `compress()` (~32 KB) and `decompress()` (~16 KB) allocate state on the stack. On small kernel / bare-metal stacks (8–16 KB), use `compress_with_state` and `decompress_with_state` with static or heap-backed state instead.
 
 ```mwl
 from mwlz.types import DictMode
@@ -290,11 +299,11 @@ Measured with `meowc -O3` (identical compressed sizes on both Linux x86_64 and W
 
 | Dataset | Original | Compressed | Ratio | Linux (C / D) | Wine (C / D) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| JSON 64 KB (Freeze) | 65536 B | 11855 B | 5.52x | 180.0 / 297.5 MB/s | 176.7 / 305.3 MB/s |
-| JSON 64 KB (Reset) | 65536 B | 18821 B | 3.48x | 134.6 / 241.3 MB/s | 141.8 / 231.9 MB/s |
-| Code 64 KB (Freeze) | 65536 B | 16389 B | 3.99x | 183.8 / 356.8 MB/s | 179.1 / 378.0 MB/s |
-| Sparse 256 KB (Freeze) | 262144 B | 549 B | 477.49x | 1081.1 / 1795.5 MB/s | 1345.0 / 1744.4 MB/s |
-| Random 256 KB (Raw) | 262144 B | 262156 B | 0.99x | 2551.7 / 3593.4 MB/s | 2525.9 / 3611.5 MB/s |
+| JSON 64 KB (Freeze) | 65536 B | 11855 B | 5.52x | 177.0 / 307.9 MB/s | 179.4 / 290.0 MB/s |
+| JSON 64 KB (Reset) | 65536 B | 18821 B | 3.48x | 150.6 / 241.5 MB/s | 138.6 / 224.1 MB/s |
+| Code 64 KB (Freeze) | 65536 B | 16389 B | 3.99x | 191.6 / 358.4 MB/s | 177.3 / 337.2 MB/s |
+| Sparse 256 KB (Freeze) | 262144 B | 549 B | 477.49x | 4729.7 / 3107.1 MB/s | 4968.9 / 3102.9 MB/s |
+| Random 256 KB (Raw) | 262144 B | 262156 B | 0.99x | 2378.2 / 3443.7 MB/s | 2488.5 / 3321.5 MB/s |
 
 Notes on reading those numbers:
 - `JSON` and `Code` in `examples/bench.mwl` repeat a fixed template (no varying IDs or timestamps), so their ratios are higher than mixed real-world logs.

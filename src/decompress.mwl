@@ -157,6 +157,14 @@ pub func decompress_with_state(src: []u8, dst: []u8, state: &mut DecompressorSta
                     var s = dst_pos - base_len
                     var d = dst_pos
                     const end = dst_pos + run_ext
+                    if base_len >= 8 {
+                        while d + 8 <= end {
+                            const chunk = *((&dst[s]) as *u64)
+                            *((&mut dst[d]) as *mut u64) = chunk
+                            d += 8
+                            s += 8
+                        }
+                    }
                     while d < end {
                         dst[d] = dst[s]
                         d += 1

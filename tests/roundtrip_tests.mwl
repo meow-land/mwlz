@@ -54,7 +54,7 @@ test "node_layout_and_header_magic" {
 
     var cs = compressor_state_new()
     var ds = decompressor_state_new()
-    var empty: [0]u8 = []
+    const empty: [0]u8 = []
     var comp: [64]u8 = [0...]
     var decomp: [1]u8 = [0...]
 
@@ -91,7 +91,7 @@ test "v2_run_extension_boundaries" {
     // 2055 (max single 3-byte token), 2056 (spans two tokens), 5000 (multi-token).
     var cs = compressor_state_new()
     var ds = decompressor_state_new()
-    var data: [5001]u8 = [0x41...]
+    const data: [5001]u8 = [0x41...]
     var comp: [6000]u8 = [0...]
     var decomp: [5001]u8 = [0...]
 
@@ -136,21 +136,39 @@ test "repeating_patterns_and_periodic_inputs" {
 test "dictionary_saturation_freeze_and_reset_cycles" {
     var cs = compressor_state_new()
     var ds = decompressor_state_new()
-    var data: [12000]u8 = [0...]
-    var comp: [15000]u8 = [0...]
-    var decomp: [12000]u8 = [0...]
+    // Mix a repeating compressible prefix with varied 2-byte tags so the block
+    // stays well below raw fallback (never triggers early abort at 4 KB) while
+    // inserting well over 3840 unique phrases to force both Freeze and Reset paths.
+    var data: [32768]u8 = [0...]
+    var comp: [36000]u8 = [0...]
+    var decomp: [32768]u8 = [0...]
 
-    // Enough distinct 2- and 3-byte sequences to fill 4096 nodes multiple times
-    var i: usize = 0
-    var k: usize = 0
-    while i + 2 < len(data) {
-        data[i] = (k & 0xFF) as u8
-        data[i + 1] = ((k >> 8) & 0xFF) as u8
-        data[i + 2] = (k % 7) as u8
-        i += 3
-        k += 1
+    const prefix: str = "RECORD_HDR:"
+    var pos: usize = 0
+    var rec: u32 = 0
+    while pos + 16 <= len(data) {
+        for j in 0..len(prefix) {
+            data[pos + j] = prefix[j]
+        }
+        data[pos + 11] = ((rec & 0x3F) as u8) + 33
+        data[pos + 12] = (((rec >> 6) & 0x3F) as u8) + 33
+        data[pos + 13] = (((rec >> 12) & 0x3F) as u8) + 33
+        data[pos + 14] = ((rec * 7) & 0x7F) as u8
+        data[pos + 15] = b'\n'
+        pos += 16
+        rec += 1
     }
-    assert_roundtrip_both(data, &mut cs, &mut ds, comp, decomp)
+
+    const c_freeze = roundtrip_with(data, DictMode.Freeze, &mut cs, &mut ds, comp, decomp)
+    assert(not is_raw_fallback(comp[0..c_freeze])!!)
+    assert(c_freeze < len(data))
+    assert(cs.is_frozen)
+
+    const c_reset = roundtrip_with(data, DictMode.Reset, &mut cs, &mut ds, comp, decomp)
+    assert(not is_raw_fallback(comp[0..c_reset])!!)
+    assert(c_reset < len(data))
+    assert(not cs.is_frozen)
+    assert(c_freeze != c_reset)
 }
 
 test "incompressible_noise_triggers_raw_fallback" {
@@ -181,7 +199,7 @@ test "strict_header_and_stream_validation" {
     var out: [512]u8 = [0...]
 
     // Truncated header
-    var short_buf: [5]u8 = [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, FORMAT_VERSION]
+    const short_buf: [5]u8 = [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, FORMAT_VERSION]
     var err_code = 0
     const _ = parse_header(short_buf) catch e {
         err_code = 1 if is_err_kind(e, 5) else -1
@@ -194,7 +212,7 @@ test "strict_header_and_stream_validation" {
     assert(err_code == 1)
 
     // Invalid magic ("ML" from v1 must be rejected!)
-    var bad_magic: [12]u8 = [0x4D, 0x4C, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    const bad_magic: [12]u8 = [0x4D, 0x4C, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
     err_code = 0
     const _ = decompress_with_state(bad_magic, out, &mut ds) catch e {
         err_code = 1 if is_err_kind(e, 3) else -1
@@ -203,7 +221,7 @@ test "strict_header_and_stream_validation" {
     assert(err_code == 1)
 
     // Unsupported version (v1 and v99)
-    var bad_ver: [12]u8 = [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, 1, 0, 0, 0, 0, 0, 0, 0]
+    const bad_ver: [12]u8 = [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, 1, 0, 0, 0, 0, 0, 0, 0]
     err_code = 0
     const _ = decompress_with_state(bad_ver, out, &mut ds) catch e {
         err_code = 1 if is_err_kind(e, 4) else -1
@@ -212,7 +230,7 @@ test "strict_header_and_stream_validation" {
     assert(err_code == 1)
 
     // Non-zero reserved flag bit (0x04)
-    var bad_flags: [12]u8 = [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, FORMAT_VERSION, 0x04, 0, 0, 0, 0, 0, 0]
+    const bad_flags: [12]u8 = [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, FORMAT_VERSION, 0x04, 0, 0, 0, 0, 0, 0]
     err_code = 0
     const _ = decompress_with_state(bad_flags, out, &mut ds) catch e {
         err_code = 1 if is_err_kind(e, 5) else -1
@@ -221,7 +239,7 @@ test "strict_header_and_stream_validation" {
     assert(err_code == 1)
 
     // Non-zero reserved header byte
-    var bad_res: [12]u8 = [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, FORMAT_VERSION, 0x00, 0x01, 0, 0, 0, 0, 0]
+    const bad_res: [12]u8 = [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, FORMAT_VERSION, 0x00, 0x01, 0, 0, 0, 0, 0]
     err_code = 0
     const _ = decompress_with_state(bad_res, out, &mut ds) catch e {
         err_code = 1 if is_err_kind(e, 5) else -1
@@ -230,7 +248,7 @@ test "strict_header_and_stream_validation" {
     assert(err_code == 1)
 
     // Trailing garbage byte on empty stream
-    var trailing_empty: [13]u8 = [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, FORMAT_VERSION, 0x00, 0, 0, 0, 0, 0, 0, 0xAA]
+    const trailing_empty: [13]u8 = [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, FORMAT_VERSION, 0x00, 0, 0, 0, 0, 0, 0, 0xAA]
     err_code = 0
     const _ = decompress_with_state(trailing_empty, out, &mut ds) catch e {
         err_code = 1 if is_err_kind(e, 6) else -1
@@ -240,7 +258,7 @@ test "strict_header_and_stream_validation" {
 
     // Crafted hit token referencing node_id == 256 (node_count) MUST fail with InvalidNodeId
     // Header: uncompressed_size = 1, control byte = 0x01 (hit), token = 0x0100 (node_id = 256)
-    var bad_node: [15]u8 = [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, FORMAT_VERSION, 0x01, 0, 0, 1, 0, 0, 0, 0x01, 0x00, 0x01]
+    const bad_node: [15]u8 = [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, FORMAT_VERSION, 0x01, 0, 0, 1, 0, 0, 0, 0x01, 0x00, 0x01]
     err_code = 0
     const _ = decompress_with_state(bad_node, out, &mut ds) catch e {
         err_code = 1 if is_err_kind(e, 7) else -1
@@ -326,7 +344,7 @@ test "top_level_convenience_and_state_reuse" {
     const c: str = "third_chunk_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
 
     var comp: [256]u8 = [0...]
-    const decomp: [128]u8 = [0...]
+    var decomp: [128]u8 = [0...]
 
     const ca = compress(a.as_bytes(), comp, DictMode.Reset)!!
     assert(decompress(comp[0..ca], decomp)!! == len(a))

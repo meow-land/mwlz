@@ -77,9 +77,9 @@ func main() {
     var cs = compressor_state_new()
     var ds = decompressor_state_new()
 
-    const data_buf: [262144]u8 = [0...]
-    const comp: [270000]u8 = [0...]
-    const decomp: [262144]u8 = [0...]
+    var data_buf: [262144]u8 = [0...]
+    var comp: [270000]u8 = [0...]
+    var decomp: [262144]u8 = [0...]
 
     fill_json(data_buf[0..65536])
     bench_one("JSON 64KB (Freeze)   ", data_buf[0..65536], DictMode.Freeze, 200, 400, &mut cs, &mut ds, comp, decomp)

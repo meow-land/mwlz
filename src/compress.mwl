@@ -259,6 +259,14 @@ pub func compress_with_state(src: []u8, dst: []u8, state: &mut CompressorState, 
         const match_base = src_pos
 
         if max_ext > 0 and src[match_target] == src[match_base] {
+            while ext_len + 8 <= max_ext {
+                const a = *((&src[match_target + ext_len]) as *u64)
+                const b = *((&src[match_base + ext_len]) as *u64)
+                if a != b {
+                    break
+                }
+                ext_len += 8
+            }
             while ext_len < max_ext and src[match_target + ext_len] == src[match_base + ext_len] {
                 ext_len += 1
             }
