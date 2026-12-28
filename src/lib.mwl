@@ -1,0 +1,45 @@
+// mwLZ v2: L1-resident deterministic dictionary block compressor.
+
+from root.types import (
+    DictMode,
+    EARLY_ABORT_WARMUP,
+    FLAG_MODE_FREEZE,
+    FLAG_RAW_FALLBACK,
+    FORMAT_VERSION,
+    HASH_SIZE,
+    HEADER_SIZE,
+    Header,
+    MAX_DEPTH,
+    MAX_INPUT_SIZE,
+    MAX_NODES,
+    MAX_RUN_EXT,
+    MAX_RUN_FREE,
+    MAGIC_0,
+    MAGIC_1,
+    MAGIC_2,
+    MAGIC_3,
+    MwlzError,
+    Node,
+    ROOT_COUNT,
+    Resettable,
+    max_compressed_size,
+    parse_header,
+    write_header,
+)
+from root.compress import CompressorState, compressor_state_new, compress, compress_with_state
+from root.decompress import DecompressorState, decompressor_state_new, decompress, decompress_with_state
+
+pub func uncompressed_size(src: []u8) -> usize ! MwlzError {
+    const hdr = parse_header(src)!
+    return hdr.uncompressed_size
+}
+
+pub func dict_mode(src: []u8) -> DictMode ! MwlzError {
+    const hdr = parse_header(src)!
+    return hdr.mode
+}
+
+pub func is_raw_fallback(src: []u8) -> bool ! MwlzError {
+    const hdr = parse_header(src)!
+    return hdr.is_raw
+}

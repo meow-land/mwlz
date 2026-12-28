@@ -1,0 +1,141 @@
+// Core constants, types, errors, and header codec for mwLZ v2.
+//
+// Wire header (12 bytes, 4-byte aligned):
+//   [0..4]  magic: "MWLZ" (0x4D, 0x57, 0x4C, 0x5A)
+//   [4]     version: 2
+//   [5]     flags: bit 0 = Freeze (1) / Reset (0), bit 1 = raw fallback, bits 2..7 = 0
+//   [6..8]  reserved: 0x00, 0x00
+//   [8..12] uncompressed_size: u32 little-endian
+
+from core.endian import read_le, write_le
+
+pub const MAGIC_0: u8 = 0x4D // 'M'
+pub const MAGIC_1: u8 = 0x57 // 'W'
+pub const MAGIC_2: u8 = 0x4C // 'L'
+pub const MAGIC_3: u8 = 0x5A // 'Z'
+
+pub const HEADER_SIZE: usize = 12
+pub const FORMAT_VERSION: u8 = 2
+
+pub const MAX_NODES: usize = 4096
+pub const ROOT_COUNT: usize = 256
+pub const MAX_DEPTH: u8 = 64
+
+// Compressor-only direct-mapped hash table (8192 * 2B = 16 KB).
+// Halves collision eviction compared to 4096 slots without changing the wire format.
+pub const HASH_SIZE: usize = 8192
+pub const HASH_MASK: usize = HASH_SIZE - 1
+pub const EMPTY_HASH: u16 = 0xFFFF
+
+pub const ROOT_PARENT_ID: u16 = 0xFFFF
+
+pub const MAX_RUN_FREE: usize = 7
+pub const MAX_RUN_EXT: usize = 2055 // 8 + ((255 << 3) | 7)
+
+pub const FLAG_MODE_FREEZE: u8 = 0x01
+pub const FLAG_RAW_FALLBACK: u8 = 0x02
+pub const FLAG_RESERVED_MASK: u8 = 0xFC
+
+pub const EARLY_ABORT_WARMUP: usize = 4096
+pub const MAX_INPUT_SIZE: usize = 0xFFFFFFFF
+
+pub trait Resettable {
+    func reset(&mut self)
+}
+
+pub struct Node {
+    parent_id: u16
+    symbol: u8
+    depth: u8
+}
+
+pub enum DictMode {
+    Freeze
+    Reset
+}
+
+pub enum MwlzError {
+    OutputBufferTooSmall
+    InputTooLarge
+    InvalidMagic
+    UnsupportedVersion
+    CorruptedHeader
+    CorruptedStream
+    InvalidNodeId
+}
+
+pub struct Header {
+    version: u8
+    flags: u8
+    mode: DictMode
+    is_raw: bool
+    uncompressed_size: usize
+}
+
+pub func mode_to_flag(mode: DictMode) -> u8 {
+    return match mode {
+        DictMode.Freeze => FLAG_MODE_FREEZE
+        DictMode.Reset => 0 as u8
+    }
+}
+
+pub func mode_from_flags(flags: u8) -> DictMode {
+    if (flags & FLAG_MODE_FREEZE) != 0 {
+        return DictMode.Freeze
+    }
+    return DictMode.Reset
+}
+
+pub func max_compressed_size(src_len: usize) -> usize {
+    return HEADER_SIZE + src_len + (src_len / 8) + 17
+}
+
+pub func write_header(dst: []u8, mode: DictMode, is_raw: bool, raw_size: usize) -> void ! MwlzError {
+    if len(dst) < HEADER_SIZE {
+        fail MwlzError.OutputBufferTooSmall
+    }
+    if raw_size > MAX_INPUT_SIZE {
+        fail MwlzError.InputTooLarge
+    }
+    var flags = mode_to_flag(mode)
+    if is_raw {
+        flags = flags | FLAG_RAW_FALLBACK
+    }
+    dst[0] = MAGIC_0
+    dst[1] = MAGIC_1
+    dst[2] = MAGIC_2
+    dst[3] = MAGIC_3
+    dst[4] = FORMAT_VERSION
+    dst[5] = flags
+    dst[6] = 0
+    dst[7] = 0
+    write_le<u32>((&mut dst[8]) as *mut u8, raw_size as u32)
+}
+
+pub func parse_header(src: []u8) -> Header ! MwlzError {
+    if len(src) < HEADER_SIZE {
+        fail MwlzError.CorruptedHeader
+    }
+    if src[0] != MAGIC_0 or src[1] != MAGIC_1 or src[2] != MAGIC_2 or src[3] != MAGIC_3 {
+        fail MwlzError.InvalidMagic
+    }
+    const ver = src[4]
+    if ver != FORMAT_VERSION {
+        fail MwlzError.UnsupportedVersion
+    }
+    const flags = src[5]
+    if (flags & FLAG_RESERVED_MASK) != 0 {
+        fail MwlzError.CorruptedHeader
+    }
+    if src[6] != 0 or src[7] != 0 {
+        fail MwlzError.CorruptedHeader
+    }
+    const raw_size = read_le<u32>((&src[8]) as *u8) as usize
+    return Header {
+        version: ver,
+        flags: flags,
+        mode: mode_from_flags(flags),
+        is_raw: (flags & FLAG_RAW_FALLBACK) != 0,
+        uncompressed_size: raw_size,
+    }
+}

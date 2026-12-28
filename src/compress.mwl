@@ -1,0 +1,323 @@
+// mwLZ v2 compressor.
+// State layout: 4096 * 4B nodes (16 KB) + 8192 * 2B hash table (16 KB) = ~32 KB.
+
+from core.endian import write_le
+from core.mem import copy, set
+from root.types import (
+    DictMode,
+    EARLY_ABORT_WARMUP,
+    EMPTY_HASH,
+    HASH_MASK,
+    HASH_SIZE,
+    HEADER_SIZE,
+    MAX_DEPTH,
+    MAX_INPUT_SIZE,
+    MAX_NODES,
+    MAX_RUN_EXT,
+    MAX_RUN_FREE,
+    MwlzError,
+    Node,
+    ROOT_COUNT,
+    ROOT_PARENT_ID,
+    Resettable,
+    write_header,
+)
+
+const DEFAULT_SEED: u32 = 0x9E3779B9
+const FNV_OFFSET: u32 = 0x811C9DC5
+const FNV_PRIME: u32 = 0x01000193
+
+pub struct CompressorState with Resettable {
+    nodes: [4096]Node
+    hash_table: [8192]u16
+    node_count: u16
+    prev_node: u16
+    is_frozen: bool
+    seed: u32
+
+    pub func reset_with_seed(&mut self, seed: u32) {
+        self.node_count = ROOT_COUNT as u16
+        self.prev_node = ROOT_PARENT_ID
+        self.is_frozen = false
+        self.seed = seed
+        set((&mut self.hash_table[0]) as *mut u8, 0xFF, HASH_SIZE * 2)
+        for i in 0..ROOT_COUNT {
+            self.nodes[i] = Node {
+                parent_id: ROOT_PARENT_ID,
+                symbol: i as u8,
+                depth: 1,
+            }
+        }
+    }
+
+    pub func reset(&mut self) {
+        self.reset_with_seed(DEFAULT_SEED)
+    }
+
+    func hash(&self, parent_id: u16, symbol: u8) -> usize {
+        const key = ((parent_id as u32) << 8) | (symbol as u32)
+        const h = (key ^ self.seed) * DEFAULT_SEED
+        return ((h ^ (h >> 16)) as usize) & HASH_MASK
+    }
+
+    func try_insert(&mut self, parent_id: u16, symbol: u8, mode: DictMode) -> bool {
+        if self.is_frozen or (self.node_count as usize) >= MAX_NODES {
+            return false
+        }
+        const parent = self.nodes[parent_id as usize]
+        if parent.depth >= MAX_DEPTH {
+            return false
+        }
+        const new_id = self.node_count
+        self.nodes[new_id as usize] = Node {
+            parent_id: parent_id,
+            symbol: symbol,
+            depth: parent.depth + 1,
+        }
+        const h = self.hash(parent_id, symbol)
+        self.hash_table[h] = new_id
+        self.node_count = new_id + 1
+
+        if (self.node_count as usize) == MAX_NODES {
+            match mode {
+                DictMode.Freeze => {
+                    self.is_frozen = true
+                }
+                DictMode.Reset => {
+                    self.node_count = ROOT_COUNT as u16
+                    set((&mut self.hash_table[0]) as *mut u8, 0xFF, HASH_SIZE * 2)
+                    self.prev_node = ROOT_PARENT_ID
+                    return true
+                }
+            }
+        }
+        return false
+    }
+}
+
+pub func compressor_state_new() -> CompressorState {
+    var state = CompressorState {
+        nodes: [Node { parent_id: ROOT_PARENT_ID, symbol: 0, depth: 1 }...],
+        hash_table: [EMPTY_HASH...],
+        node_count: ROOT_COUNT as u16,
+        prev_node: ROOT_PARENT_ID,
+        is_frozen: false,
+        seed: DEFAULT_SEED,
+    }
+    state.reset()
+    return state
+}
+
+// Inline seed mixer over up to the first 64 input bytes (private to compressor).
+func derive_seed(src: []u8) -> u32 {
+    var h = FNV_OFFSET
+    const sample = len(src) if len(src) < 64 else 64
+    for i in 0..sample {
+        h = (h ^ (src[i] as u32)) * FNV_PRIME
+    }
+    h = h ^ (h >> 16)
+    h = h * DEFAULT_SEED
+    return h ^ (h >> 15)
+}
+
+func emit_raw_fallback(src: []u8, dst: []u8, mode: DictMode) -> usize ! MwlzError {
+    const needed = HEADER_SIZE + len(src)
+    if len(dst) < needed {
+        fail MwlzError.OutputBufferTooSmall
+    }
+    write_header(dst, mode, true, len(src))!
+    if len(src) > 0 {
+        copy((&mut dst[HEADER_SIZE]) as *mut u8, (&src[0]) as *u8, len(src))
+    }
+    return needed
+}
+
+struct PackWriter {
+    dst: []u8
+    dst_pos: usize
+    ctrl_pos: usize
+    control_byte: u8
+    count: u8
+
+    func flush_pack(&mut self) {
+        self.dst[self.ctrl_pos] = self.control_byte
+        self.control_byte = 0
+        self.count = 0
+        self.ctrl_pos = self.dst_pos
+        if self.dst_pos < len(self.dst) {
+            self.dst_pos += 1
+        }
+    }
+
+    func push_literal(&mut self, byte: u8) -> void ! MwlzError {
+        if self.dst_pos >= len(self.dst) {
+            fail MwlzError.OutputBufferTooSmall
+        }
+        self.dst[self.dst_pos] = byte
+        self.dst_pos += 1
+        self.count += 1
+        if self.count == 8 {
+            self.flush_pack()
+        }
+    }
+
+    func push_hit(&mut self, node_id: u16, run_ext: usize) -> void ! MwlzError {
+        self.control_byte = self.control_byte | ((1 as u8) << self.count)
+
+        var run_lo: u16 = 0
+        var overflow = false
+        var extra: u8 = 0
+        if run_ext <= MAX_RUN_FREE {
+            run_lo = run_ext as u16
+        } else {
+            const clamped = run_ext if run_ext <= MAX_RUN_EXT else MAX_RUN_EXT
+            const rem = clamped - 8
+            run_lo = (rem & 0x07) as u16
+            extra = (rem >> 3) as u8
+            overflow = true
+        }
+
+        var token: u16 = (node_id & 0x0FFF) | (run_lo << 12)
+        if overflow {
+            token = token | 0x8000
+        }
+
+        const needed = 3 as usize if overflow else 2 as usize
+        if self.dst_pos + needed > len(self.dst) {
+            fail MwlzError.OutputBufferTooSmall
+        }
+        write_le<u16>((&mut self.dst[self.dst_pos]) as *mut u8, token)
+        self.dst_pos += 2
+        if overflow {
+            self.dst[self.dst_pos] = extra
+            self.dst_pos += 1
+        }
+        self.count += 1
+        if self.count == 8 {
+            self.flush_pack()
+        }
+    }
+
+    func finish(&mut self) -> usize {
+        if self.count > 0 {
+            self.dst[self.ctrl_pos] = self.control_byte
+            return self.dst_pos
+        }
+        return self.ctrl_pos
+    }
+}
+
+pub func compress_with_state(src: []u8, dst: []u8, state: &mut CompressorState, mode: DictMode) -> usize ! MwlzError {
+    if len(src) > MAX_INPUT_SIZE {
+        fail MwlzError.InputTooLarge
+    }
+    if len(dst) < HEADER_SIZE {
+        fail MwlzError.OutputBufferTooSmall
+    }
+    if len(src) == 0 {
+        write_header(dst, mode, false, 0)!
+        return HEADER_SIZE
+    }
+
+    const raw_total = HEADER_SIZE + len(src)
+    state.reset_with_seed(derive_seed(src))
+
+    var writer = PackWriter {
+        dst: dst,
+        dst_pos: HEADER_SIZE + 1,
+        ctrl_pos: HEADER_SIZE,
+        control_byte: 0,
+        count: 0,
+    }
+
+    var src_pos: usize = 0
+    while src_pos < len(src) {
+        const first_byte = src[src_pos]
+        var curr_node = first_byte as u16
+        var match_len: usize = 1
+
+        while src_pos + match_len < len(src) {
+            const next_sym = src[src_pos + match_len]
+            const h = state.hash(curr_node, next_sym)
+            const cand = state.hash_table[h]
+            if cand != EMPTY_HASH and cand < state.node_count {
+                const node = state.nodes[cand as usize]
+                if node.parent_id == curr_node and node.symbol == next_sym {
+                    curr_node = cand
+                    match_len += 1
+                    continue
+                }
+            }
+            break
+        }
+
+        // Cyclic run extension: src[match_target + k] == src[match_base + k].
+        var ext_len: usize = 0
+        const avail = len(src) - (src_pos + match_len)
+        const max_ext = avail if avail < MAX_RUN_EXT else MAX_RUN_EXT
+        const match_target = src_pos + match_len
+        const match_base = src_pos
+
+        if max_ext > 0 and src[match_target] == src[match_base] {
+            while ext_len < max_ext and src[match_target + ext_len] == src[match_base + ext_len] {
+                ext_len += 1
+            }
+        }
+
+        var token_node = curr_node
+        if match_len == 1 and ext_len == 0 {
+            writer.push_literal(first_byte) catch e {
+                match e {
+                    MwlzError.OutputBufferTooSmall => {
+                        return emit_raw_fallback(src, dst, mode)!
+                    }
+                    _ => fail e
+                }
+            }
+            token_node = first_byte as u16
+            src_pos += 1
+        } else {
+            writer.push_hit(curr_node, ext_len) catch e {
+                match e {
+                    MwlzError.OutputBufferTooSmall => {
+                        return emit_raw_fallback(src, dst, mode)!
+                    }
+                    _ => fail e
+                }
+            }
+            src_pos += match_len + ext_len
+        }
+
+        // Classic LZW insertion: learn (prev_node, first_byte) one step behind the decoder.
+        if not state.is_frozen {
+            if state.prev_node != ROOT_PARENT_ID {
+                const was_reset = state.try_insert(state.prev_node, first_byte, mode)
+                if was_reset {
+                    state.prev_node = ROOT_PARENT_ID
+                } else {
+                    state.prev_node = token_node
+                }
+            } else {
+                state.prev_node = token_node
+            }
+        }
+
+        // Early abort on incompressible data (checks local expansion after warmup).
+        const written_payload = writer.dst_pos - HEADER_SIZE
+        if writer.dst_pos > raw_total or (src_pos >= EARLY_ABORT_WARMUP and written_payload >= src_pos) {
+            return emit_raw_fallback(src, dst, mode)!
+        }
+    }
+
+    const final_len = writer.finish()
+    if final_len >= raw_total {
+        return emit_raw_fallback(src, dst, mode)!
+    }
+    write_header(dst, mode, false, len(src))!
+    return final_len
+}
+
+pub func compress(src: []u8, dst: []u8, mode: DictMode) -> usize ! MwlzError {
+    var state = compressor_state_new()
+    return compress_with_state(src, dst, &mut state, mode)!
+}

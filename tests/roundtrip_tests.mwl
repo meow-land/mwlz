@@ -1,0 +1,339 @@
+// Comprehensive roundtrip, boundary, wire-format, and corruption tests for mwLZ v2.
+
+from root.types import(
+    DictMode,
+    FORMAT_VERSION,
+    HEADER_SIZE,
+    MAGIC_0,
+    MAGIC_1,
+    MAGIC_2,
+    MAGIC_3,
+    MwlzError,
+    Node,
+    max_compressed_size,
+    parse_header,
+)
+from root.compress import CompressorState, compress, compress_with_state, compressor_state_new
+from root.decompress import DecompressorState, decompress, decompress_with_state, decompressor_state_new
+from root.lib import dict_mode, is_raw_fallback, uncompressed_size
+
+func roundtrip_with(input: []u8, mode: DictMode, cs: &mut CompressorState, ds: &mut DecompressorState, comp: []u8, decomp: []u8) -> usize {
+    const c_len = compress_with_state(input, comp, cs, mode)!!
+    assert(c_len <= max_compressed_size(len(input)))
+    assert(c_len <= HEADER_SIZE + len(input))
+
+    const d_len = decompress_with_state(comp[0..c_len], decomp, ds)!!
+    assert(d_len == len(input))
+    for i in 0..len(input) {
+        assert(decomp[i] == input[i])
+    }
+    return c_len
+}
+
+func assert_roundtrip_both(input: []u8, cs: &mut CompressorState, ds: &mut DecompressorState, comp: []u8, decomp: []u8) {
+    const _ = roundtrip_with(input, DictMode.Freeze, cs, ds, comp, decomp)
+    const _ = roundtrip_with(input, DictMode.Reset, cs, ds, comp, decomp)
+}
+
+func is_err_kind(err: MwlzError, target: i32) -> bool {
+    const code = match err {
+        MwlzError.OutputBufferTooSmall => 1
+        MwlzError.InputTooLarge => 2
+        MwlzError.InvalidMagic => 3
+        MwlzError.UnsupportedVersion => 4
+        MwlzError.CorruptedHeader => 5
+        MwlzError.CorruptedStream => 6
+        MwlzError.InvalidNodeId => 7
+    }
+    return code == target
+}
+
+test "node_layout_and_header_magic" {
+    assert(@size_of(Node) == 4)
+    assert(HEADER_SIZE == 12)
+
+    var cs = compressor_state_new()
+    var ds = decompressor_state_new()
+    var empty: [0]u8 = []
+    var comp: [64]u8 = [0...]
+    var decomp: [1]u8 = [0...]
+
+    const c_len = compress_with_state(empty, comp, &mut cs, DictMode.Freeze)!!
+    assert(c_len == 12)
+    assert(comp[0] == MAGIC_0 and comp[1] == MAGIC_1 and comp[2] == MAGIC_2 and comp[3] == MAGIC_3)
+    assert(comp[4] == FORMAT_VERSION)
+    assert(comp[5] == 0x01)
+    assert(comp[6] == 0 and comp[7] == 0)
+    assert(uncompressed_size(comp[0..c_len])!! == 0)
+    assert(not is_raw_fallback(comp[0..c_len])!!)
+    assert(decompress_with_state(comp[0..c_len], decomp, &mut ds)!! == 0)
+
+    const c_reset = compress_with_state(empty, comp, &mut cs, DictMode.Reset)!!
+    assert(c_reset == 12 and comp[5] == 0x00)
+    assert(decompress_with_state(comp[0..c_reset], decomp, &mut ds)!! == 0)
+}
+
+test "single_byte_and_small_literals" {
+    var cs = compressor_state_new()
+    var ds = decompressor_state_new()
+    var comp: [256]u8 = [0...]
+    var decomp: [128]u8 = [0...]
+
+    const one: [1]u8 = [0x78]
+    assert_roundtrip_both(one, &mut cs, &mut ds, comp, decomp)
+
+    const alpha: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+    assert_roundtrip_both(alpha.as_bytes(), &mut cs, &mut ds, comp, decomp)
+}
+
+test "v2_run_extension_boundaries" {
+    // Tests 11-bit run_ext boundaries: 7 (free), 8 (overflow min), 9, 263, 264,
+    // 2055 (max single 3-byte token), 2056 (spans two tokens), 5000 (multi-token).
+    var cs = compressor_state_new()
+    var ds = decompressor_state_new()
+    var data: [5001]u8 = [0x41...]
+    var comp: [6000]u8 = [0...]
+    var decomp: [5001]u8 = [0...]
+
+    const lens: [8]usize = [8, 9, 10, 264, 265, 2056, 2057, 5001]
+    for k in 0..len(lens) {
+        const n = lens[k]
+        assert_roundtrip_both(data[0..n], &mut cs, &mut ds, comp, decomp)
+    }
+
+    // Single 2056-byte run compresses to header (12) + ctrl (1) + 3B token = 16 bytes!
+    const c_2056 = roundtrip_with(data[0..2056], DictMode.Freeze, &mut cs, &mut ds, comp, decomp)
+    assert(c_2056 == 16)
+}
+
+test "repeating_patterns_and_periodic_inputs" {
+    var cs = compressor_state_new()
+    var ds = decompressor_state_new()
+    var comp: [8192]u8 = [0...]
+    var decomp: [4096]u8 = [0...]
+
+    const periods: [7]usize = [1, 2, 3, 7, 8, 9, 16]
+    for p_idx in 0..len(periods) {
+        const period = periods[p_idx]
+        var buf: [2048]u8 = [0...]
+        for i in 0..len(buf) {
+            buf[i] = (i % period) as u8
+        }
+        assert_roundtrip_both(buf, &mut cs, &mut ds, comp, decomp)
+    }
+
+    // Classic repeating phrase that also hits MAX_DEPTH = 64
+    const phrase: str = "CONTAINER_HEADER_RECORD_FIELD_ID_0123456789_"
+    var big: [4096]u8 = [0...]
+    for i in 0..len(big) {
+        big[i] = phrase[i % len(phrase)]
+    }
+    const c_len = roundtrip_with(big, DictMode.Freeze, &mut cs, &mut ds, comp, decomp)
+    assert(c_len * 3 < len(big))
+    const _ = roundtrip_with(big, DictMode.Reset, &mut cs, &mut ds, comp, decomp)
+}
+
+test "dictionary_saturation_freeze_and_reset_cycles" {
+    var cs = compressor_state_new()
+    var ds = decompressor_state_new()
+    var data: [12000]u8 = [0...]
+    var comp: [15000]u8 = [0...]
+    var decomp: [12000]u8 = [0...]
+
+    // Enough distinct 2- and 3-byte sequences to fill 4096 nodes multiple times
+    var i: usize = 0
+    var k: usize = 0
+    while i + 2 < len(data) {
+        data[i] = (k & 0xFF) as u8
+        data[i + 1] = ((k >> 8) & 0xFF) as u8
+        data[i + 2] = (k % 7) as u8
+        i += 3
+        k += 1
+    }
+    assert_roundtrip_both(data, &mut cs, &mut ds, comp, decomp)
+}
+
+test "incompressible_noise_triggers_raw_fallback" {
+    var cs = compressor_state_new()
+    var ds = decompressor_state_new()
+    var noise: [16384]u8 = [0...]
+    var comp: [20000]u8 = [0...]
+    var decomp: [16384]u8 = [0...]
+
+    var seed: u32 = 123456789
+    for i in 0..len(noise) {
+        seed = seed * 1664525 + 1013904223
+        noise[i] = (seed >> 24) as u8
+    }
+
+    const c_freeze = roundtrip_with(noise, DictMode.Freeze, &mut cs, &mut ds, comp, decomp)
+    assert(is_raw_fallback(comp[0..c_freeze])!!)
+    assert(c_freeze == HEADER_SIZE + len(noise))
+
+    const c_reset = roundtrip_with(noise, DictMode.Reset, &mut cs, &mut ds, comp, decomp)
+    assert(is_raw_fallback(comp[0..c_reset])!!)
+    assert(c_reset == HEADER_SIZE + len(noise))
+}
+
+test "strict_header_and_stream_validation" {
+    var cs = compressor_state_new()
+    var ds = decompressor_state_new()
+    var out: [512]u8 = [0...]
+
+    // Truncated header
+    var short_buf: [5]u8 = [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, FORMAT_VERSION]
+    var err_code = 0
+    const _ = parse_header(short_buf) catch e {
+        err_code = 1 if is_err_kind(e, 5) else -1
+        parse_header([
+                0x4D, 0x57, 0x4C, 0x5A,
+                2, 0, 0, 0,
+                0, 0, 0, 0
+            ])!!
+    }
+    assert(err_code == 1)
+
+    // Invalid magic ("ML" from v1 must be rejected!)
+    var bad_magic: [12]u8 = [0x4D, 0x4C, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    err_code = 0
+    const _ = decompress_with_state(bad_magic, out, &mut ds) catch e {
+        err_code = 1 if is_err_kind(e, 3) else -1
+        0 as usize
+    }
+    assert(err_code == 1)
+
+    // Unsupported version (v1 and v99)
+    var bad_ver: [12]u8 = [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, 1, 0, 0, 0, 0, 0, 0, 0]
+    err_code = 0
+    const _ = decompress_with_state(bad_ver, out, &mut ds) catch e {
+        err_code = 1 if is_err_kind(e, 4) else -1
+        0 as usize
+    }
+    assert(err_code == 1)
+
+    // Non-zero reserved flag bit (0x04)
+    var bad_flags: [12]u8 = [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, FORMAT_VERSION, 0x04, 0, 0, 0, 0, 0, 0]
+    err_code = 0
+    const _ = decompress_with_state(bad_flags, out, &mut ds) catch e {
+        err_code = 1 if is_err_kind(e, 5) else -1
+        0 as usize
+    }
+    assert(err_code == 1)
+
+    // Non-zero reserved header byte
+    var bad_res: [12]u8 = [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, FORMAT_VERSION, 0x00, 0x01, 0, 0, 0, 0, 0]
+    err_code = 0
+    const _ = decompress_with_state(bad_res, out, &mut ds) catch e {
+        err_code = 1 if is_err_kind(e, 5) else -1
+        0 as usize
+    }
+    assert(err_code == 1)
+
+    // Trailing garbage byte on empty stream
+    var trailing_empty: [13]u8 = [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, FORMAT_VERSION, 0x00, 0, 0, 0, 0, 0, 0, 0xAA]
+    err_code = 0
+    const _ = decompress_with_state(trailing_empty, out, &mut ds) catch e {
+        err_code = 1 if is_err_kind(e, 6) else -1
+        0 as usize
+    }
+    assert(err_code == 1)
+
+    // Crafted hit token referencing node_id == 256 (node_count) MUST fail with InvalidNodeId
+    // Header: uncompressed_size = 1, control byte = 0x01 (hit), token = 0x0100 (node_id = 256)
+    var bad_node: [15]u8 = [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, FORMAT_VERSION, 0x01, 0, 0, 1, 0, 0, 0, 0x01, 0x00, 0x01]
+    err_code = 0
+    const _ = decompress_with_state(bad_node, out, &mut ds) catch e {
+        err_code = 1 if is_err_kind(e, 7) else -1
+        0 as usize
+    }
+    assert(err_code == 1)
+
+    // Trailing garbage on compressed stream + truncation at every byte
+    const sample_s: str = "MWLZ_STRICT_CORRUPTION_CHECK_PAYLOAD_MWLZ_STRICT_CORRUPTION_CHECK_PAYLOAD_MWLZ_STRICT_CORRUPTION_CHECK_PAYLOAD_MWLZ_STRICT_CORRUPTION_CHECK_PAYLOAD_"
+    const sample = sample_s.as_bytes()
+    var comp: [512]u8 = [0...]
+    const c_len = compress_with_state(sample, comp, &mut cs, DictMode.Freeze)!!
+    assert(c_len < len(sample) + HEADER_SIZE)
+
+    for cut in 0..c_len {
+        var failed = false
+        const _ = decompress_with_state(comp[0..cut], out, &mut ds) catch {
+            failed = true
+            0 as usize
+        }
+        assert(failed)
+    }
+
+    comp[c_len] = 0x55
+    err_code = 0
+    const _ = decompress_with_state(comp[0..(c_len + 1)], out, &mut ds) catch e {
+        err_code = 1 if is_err_kind(e, 6) else -1
+        0 as usize
+    }
+    assert(err_code == 1)
+
+    // Bit-flip every payload byte: must never panic
+    for idx in HEADER_SIZE..c_len {
+        comp[idx] = comp[idx] ^ 0xFF
+        const _ = decompress_with_state(comp[0..c_len], out, &mut ds) catch {
+            0 as usize
+        }
+        comp[idx] = comp[idx] ^ 0xFF
+    }
+
+    // Exact buffer succeeds; 1 byte short fails with OutputBufferTooSmall
+    var exact: [256]u8 = [0...]
+    assert(decompress_with_state(comp[0..c_len], exact[0..len(sample)], &mut ds)!! == len(sample))
+    err_code = 0
+    const _ = decompress_with_state(comp[0..c_len], exact[0..(len(sample) - 1)], &mut ds) catch e {
+        err_code = 1 if is_err_kind(e, 1) else -1
+        0 as usize
+    }
+    assert(err_code == 1)
+}
+
+test "unaligned_slices_and_header_introspection" {
+    var cs = compressor_state_new()
+    var ds = decompressor_state_new()
+    const msg: str = "UNALIGNED_BUFFER_TEST_PAYLOAD_UNALIGNED_BUFFER_TEST_PAYLOAD_UNALIGNED_BUFFER_TEST_PAYLOAD_UNALIGNED_BUFFER_TEST_PAYLOAD_UNALIGNED_BUFFER_TEST_PAYLOAD_"
+    const sample = msg.as_bytes()
+    var raw_comp: [512]u8 = [0...]
+    var raw_decomp: [256]u8 = [0...]
+
+    for off in 1..8 {
+        const c_slice = raw_comp[off..len(raw_comp)]
+        const c_len = compress_with_state(sample, c_slice, &mut cs, DictMode.Freeze)!!
+        assert(uncompressed_size(c_slice[0..c_len])!! == len(sample))
+        assert(not is_raw_fallback(c_slice[0..c_len])!!)
+        const is_freeze = match dict_mode(c_slice[0..c_len])!! {
+            DictMode.Freeze => true
+            DictMode.Reset => false
+        }
+        assert(is_freeze)
+
+        const d_slice = raw_decomp[off..(off + len(sample))]
+        const d_len = decompress_with_state(c_slice[0..c_len], d_slice, &mut ds)!!
+        assert(d_len == len(sample))
+        for i in 0..len(sample) {
+            assert(d_slice[i] == sample[i])
+        }
+    }
+}
+
+test "top_level_convenience_and_state_reuse" {
+    const a: str = "first_chunk_data_12345_first_chunk_data_12345"
+    const b: str = "second_chunk_with_different_content_abcdef"
+    const c: str = "third_chunk_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+
+    var comp: [256]u8 = [0...]
+    const decomp: [128]u8 = [0...]
+
+    const ca = compress(a.as_bytes(), comp, DictMode.Reset)!!
+    assert(decompress(comp[0..ca], decomp)!! == len(a))
+
+    var cs = compressor_state_new()
+    var ds = decompressor_state_new()
+    const _ = roundtrip_with(a.as_bytes(), DictMode.Reset, &mut cs, &mut ds, comp, decomp)
+    const _ = roundtrip_with(b.as_bytes(), DictMode.Freeze, &mut cs, &mut ds, comp, decomp)
+    const _ = roundtrip_with(c.as_bytes(), DictMode.Freeze, &mut cs, &mut ds, comp, decomp)
+}

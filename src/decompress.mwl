@@ -1,0 +1,211 @@
+// mwLZ v2 decompressor.
+// State layout: 4096 * 4B nodes = 16 KB (fits comfortably in L1D).
+
+from core.endian import read_le
+from core.mem import copy
+from root.types import (
+    DictMode,
+    HEADER_SIZE,
+    MAX_DEPTH,
+    MAX_NODES,
+    MwlzError,
+    Node,
+    ROOT_COUNT,
+    ROOT_PARENT_ID,
+    Resettable,
+    parse_header,
+)
+
+pub struct DecompressorState with Resettable {
+    nodes: [4096]Node
+
+    pub func reset(&mut self) {
+        for i in 0..ROOT_COUNT {
+            self.nodes[i] = Node {
+                parent_id: ROOT_PARENT_ID,
+                symbol: i as u8,
+                depth: 1,
+            }
+        }
+    }
+}
+
+pub func decompressor_state_new() -> DecompressorState {
+    var state = DecompressorState {
+        nodes: [Node { parent_id: ROOT_PARENT_ID, symbol: 0, depth: 1 }...],
+    }
+    state.reset()
+    return state
+}
+
+pub func decompress_with_state(src: []u8, dst: []u8, state: &mut DecompressorState) -> usize ! MwlzError {
+    const hdr = parse_header(src)!
+    const raw_size = hdr.uncompressed_size
+
+    if len(dst) < raw_size {
+        fail MwlzError.OutputBufferTooSmall
+    }
+    if raw_size == 0 {
+        if len(src) != HEADER_SIZE {
+            fail MwlzError.CorruptedStream
+        }
+        return 0
+    }
+
+    if hdr.is_raw {
+        const needed = HEADER_SIZE + raw_size
+        if len(src) != needed {
+            fail MwlzError.CorruptedStream
+        }
+        copy((&mut dst[0]) as *mut u8, (&src[HEADER_SIZE]) as *u8, raw_size)
+        return raw_size
+    }
+
+    state.reset()
+
+    var node_count: u16 = ROOT_COUNT as u16
+    var prev_node: u16 = ROOT_PARENT_ID
+    var is_frozen = false
+
+    var src_pos: usize = HEADER_SIZE
+    var dst_pos: usize = 0
+
+    while dst_pos < raw_size {
+        if src_pos >= len(src) {
+            fail MwlzError.CorruptedStream
+        }
+        const control_byte = src[src_pos]
+        src_pos += 1
+
+        for bit_idx in 0..8 {
+            if dst_pos >= raw_size {
+                break
+            }
+            const is_hit = ((control_byte >> (bit_idx as u8)) & 1) != 0
+            var token_node: u16 = 0
+            var first_char: u8 = 0
+
+            if not is_hit {
+                if src_pos >= len(src) {
+                    fail MwlzError.CorruptedStream
+                }
+                const byte = src[src_pos]
+                src_pos += 1
+                dst[dst_pos] = byte
+                dst_pos += 1
+                token_node = byte as u16
+                first_char = byte
+            } else {
+                if src_pos + 2 > len(src) {
+                    fail MwlzError.CorruptedStream
+                }
+                const token = read_le<u16>((&src[src_pos]) as *u8)
+                src_pos += 2
+
+                const node_id = token & 0x0FFF
+                const run_lo = ((token >> 12) & 0x07) as usize
+                const overflow = (token & 0x8000) != 0
+
+                var run_ext = run_lo
+                if overflow {
+                    if src_pos >= len(src) {
+                        fail MwlzError.CorruptedStream
+                    }
+                    const extra = src[src_pos] as usize
+                    src_pos += 1
+                    run_ext = 8 + ((extra << 3) | run_lo)
+                }
+
+                // Encoder matches strictly before inserting, so valid node_id < node_count.
+                if node_id >= node_count {
+                    fail MwlzError.InvalidNodeId
+                }
+
+                const node = state.nodes[node_id as usize]
+                const base_len = node.depth as usize
+                const remain = raw_size - dst_pos
+                if base_len > remain or run_ext > remain - base_len {
+                    fail MwlzError.CorruptedStream
+                }
+
+                if base_len == 1 {
+                    dst[dst_pos] = node.symbol
+                    first_char = node.symbol
+                } else if base_len == 2 {
+                    const p_sym = node.parent_id as u8
+                    dst[dst_pos] = p_sym
+                    dst[dst_pos + 1] = node.symbol
+                    first_char = p_sym
+                } else {
+                    var curr = node_id
+                    var p = dst_pos + base_len
+                    while (curr as usize) >= ROOT_COUNT {
+                        p -= 1
+                        const n = state.nodes[curr as usize]
+                        dst[p] = n.symbol
+                        curr = n.parent_id
+                    }
+                    const root_sym = curr as u8
+                    dst[p - 1] = root_sym
+                    first_char = root_sym
+                }
+
+                dst_pos += base_len
+                token_node = node_id
+
+                if run_ext > 0 {
+                    var s = dst_pos - base_len
+                    var d = dst_pos
+                    const end = dst_pos + run_ext
+                    while d < end {
+                        dst[d] = dst[s]
+                        d += 1
+                        s += 1
+                    }
+                    dst_pos = end
+                }
+            }
+
+            // Mirror encoder insertion so both node tables stay identical.
+            var was_reset = false
+            if prev_node != ROOT_PARENT_ID and not is_frozen and (node_count as usize) < MAX_NODES {
+                const parent = state.nodes[prev_node as usize]
+                if parent.depth < MAX_DEPTH {
+                    state.nodes[node_count as usize] = Node {
+                        parent_id: prev_node,
+                        symbol: first_char,
+                        depth: parent.depth + 1,
+                    }
+                    node_count += 1
+                    if (node_count as usize) == MAX_NODES {
+                        match hdr.mode {
+                            DictMode.Freeze => {
+                                is_frozen = true
+                            }
+                            DictMode.Reset => {
+                                node_count = ROOT_COUNT as u16
+                                was_reset = true
+                            }
+                        }
+                    }
+                }
+            }
+
+            if was_reset {
+                prev_node = ROOT_PARENT_ID
+            } else {
+                prev_node = token_node
+            }
+        }
+    }
+
+    if dst_pos != raw_size or src_pos != len(src) {
+        fail MwlzError.CorruptedStream
+    }
+    return dst_pos
+}
+
+pub func decompress(src: []u8, dst: []u8) -> usize ! MwlzError {
+    var state = decompressor_state_new()
+    return decompress_with_state(src, dst, &mut state)!
+}

@@ -1,0 +1,96 @@
+// Benchmark for mwLZ v2 in meowL (64 KB – 1 MB chunks).
+// Run: meowc mwlz/examples/bench.mwl -O3 -o /tmp/mwlz_bench && /tmp/mwlz_bench
+
+from std.io import print
+from std.time import instant_now
+from root.types import DictMode
+from root.compress import CompressorState, compress_with_state, compressor_state_new
+from root.decompress import DecompressorState, decompress_with_state, decompressor_state_new
+
+func bench_one(label: str, data: []u8, mode: DictMode, iters_c: usize, iters_d: usize, cs: &mut CompressorState, ds: &mut DecompressorState, comp: []u8, decomp: []u8) {
+    const c_len = compress_with_state(data, comp, cs, mode)!!
+    const d_len = decompress_with_state(comp[0..c_len], decomp, ds)!!
+    assert(d_len == len(data))
+    for i in 0..len(data) {
+        assert(decomp[i] == data[i])
+    }
+
+    const t0 = instant_now()
+    for _ in 0..iters_c {
+        const _ = compress_with_state(data, comp, cs, mode)!!
+    }
+    const c_ns = t0.elapsed_nanos()
+
+    const t1 = instant_now()
+    for _ in 0..iters_d {
+        const _ = decompress_with_state(comp[0..c_len], decomp, ds)!!
+    }
+    const d_ns = t1.elapsed_nanos()
+
+    const total_c_bytes = (len(data) as u64) * (iters_c as u64)
+    const total_d_bytes = (len(data) as u64) * (iters_d as u64)
+    // MB/s = (bytes * 1e9 / ns) / (1024 * 1024)
+    const c_mbs = (total_c_bytes as f64) * 1000000000.0 / ((c_ns as f64) * 1048576.0)
+    const d_mbs = (total_d_bytes as f64) * 1000000000.0 / ((d_ns as f64) * 1048576.0)
+    const ratio = (len(data) as f64) / (c_len as f64)
+
+    print(f"{label}  orig={len(data)}B  comp={c_len}B  ratio={ratio:.2}x  comp={c_mbs:.1} MB/s  decomp={d_mbs:.1} MB/s")
+}
+
+func fill_json(buf: []u8) {
+    const pat: str = "{\"id\":1042,\"service\":\"auth-api\",\"path\":\"/v1/session/verify\",\"status\":200,\"ms\":4.25}\n"
+    for i in 0..len(buf) {
+        buf[i] = pat[i % len(pat)]
+    }
+}
+
+func fill_code(buf: []u8) {
+    const pat: str = "pub struct Block { id: u32, size: u32, flags: u16 }\nfunc is_ok(&self) -> bool { return self.size > 0 }\n"
+    for i in 0..len(buf) {
+        buf[i] = pat[i % len(pat)]
+    }
+}
+
+func fill_sparse(buf: []u8) {
+    for i in 0..len(buf) {
+        buf[i] = 0
+    }
+    var p: usize = 0
+    while p + 1 < len(buf) {
+        buf[p] = 0xFF
+        buf[p + 1] = 0xAA
+        p += 4096
+    }
+}
+
+func fill_random(buf: []u8) {
+    var s: u32 = 0x12345678
+    for i in 0..len(buf) {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 17)
+        s = s ^ (s << 5)
+        buf[i] = s as u8
+    }
+}
+
+func main() {
+    var cs = compressor_state_new()
+    var ds = decompressor_state_new()
+
+    const data_buf: [262144]u8 = [0...]
+    const comp: [270000]u8 = [0...]
+    const decomp: [262144]u8 = [0...]
+
+    fill_json(data_buf[0..65536])
+    bench_one("JSON 64KB (Freeze)   ", data_buf[0..65536], DictMode.Freeze, 200, 400, &mut cs, &mut ds, comp, decomp)
+    bench_one("JSON 64KB (Reset)    ", data_buf[0..65536], DictMode.Reset, 200, 400, &mut cs, &mut ds, comp, decomp)
+
+    fill_code(data_buf[0..65536])
+    bench_one("Code 64KB (Freeze)   ", data_buf[0..65536], DictMode.Freeze, 200, 400, &mut cs, &mut ds, comp, decomp)
+
+    fill_sparse(data_buf)
+    bench_one("Sparse 256KB (Freeze)", data_buf, DictMode.Freeze, 100, 200, &mut cs, &mut ds, comp, decomp)
+
+    fill_random(data_buf)
+    bench_one("Random 256KB (Raw)   ", data_buf, DictMode.Freeze, 100, 200, &mut cs, &mut ds, comp, decomp)
+}

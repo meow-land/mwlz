@@ -1,0 +1,10 @@
+[package]
+name = "mwlz"
+version = "0.2.0"
+license = "Apache-2.0"
+description = "L1-resident deterministic dictionary block compressor (mwLZ v2)"
+
+[build]
+type = "lib"
+entry = "src/lib.mwl"
+root = "src"
